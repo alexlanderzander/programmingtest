@@ -1189,17 +1189,23 @@ def result_archive(output: Path, destination: Path) -> None:
         raise PrivateJobError("Private result archive limit")
 
 
-def validate_execution_budget(source: Path, timeout_seconds: int, device_archive_budget: bool) -> None:
-    if not device_archive_budget:
+def validate_execution_budget(source: Path, timeout_seconds: int, device_archive_budget: bool,
+                              simulator_smoke: bool = False) -> None:
+    if not device_archive_budget and not simulator_smoke:
         if not 1 <= timeout_seconds <= 3000:
             raise PrivateJobError("Invalid job timeout")
         return
-    if timeout_seconds != 4200:
+    if device_archive_budget and (simulator_smoke or timeout_seconds != 4200):
         raise PrivateJobError("Invalid device archive timeout")
     path = source / "bundle-provenance.json"
     if path.is_symlink() or not path.is_file() or not 1 <= path.stat().st_size <= 4 * 1024 ** 2:
-        raise PrivateJobError("Device archive authorization unavailable")
+        raise PrivateJobError("Private execution mode authorization unavailable")
     value = _unique_private_json(path.read_bytes())
+    if simulator_smoke:
+        if (timeout_seconds != 3000 or not isinstance(value, dict) or value.get("ci_suite") != "simulator-smoke"
+                or "production_validation" in value or "production_archive_only" in value):
+            raise PrivateJobError("Expected a simulator smoke bundle")
+        return
     descriptor = value.get("production_validation") if isinstance(value, dict) else None
     if (not isinstance(value, dict) or value.get("ci_suite") != "native-production-validation"
             or descriptor != {"schema_version": 1, "mode": "ios-device-release"}
@@ -1209,7 +1215,7 @@ def validate_execution_budget(source: Path, timeout_seconds: int, device_archive
 
 
 def run(broker: Broker, expected_sha256: str, timeout_seconds: int, temporary_root: Path,
-        *, device_archive_budget: bool = False) -> int:
+        *, device_archive_budget: bool = False, simulator_smoke: bool = False) -> int:
     code, status = 1, "error"
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="private-native-job-", dir=temporary_root) as name:
@@ -1225,7 +1231,7 @@ def run(broker: Broker, expected_sha256: str, timeout_seconds: int, temporary_ro
             source = workspace / "source"
             public_phase("source-integrity", "started", started)
             extract_source(archive, source)
-            validate_execution_budget(source, timeout_seconds, device_archive_budget)
+            validate_execution_budget(source, timeout_seconds, device_archive_budget, simulator_smoke)
             public_phase("source-integrity", "finished", started)
             transport = read_artifact_transport(source)
             descriptor = read_artifact_descriptor(source)
@@ -1289,8 +1295,11 @@ def main(argv=None) -> int:
     parser.add_argument("--job", required=True)
     parser.add_argument("--source-sha256", required=True)
     parser.add_argument("--timeout-seconds", type=int, default=3000)
-    parser.add_argument("--device-archive-budget", action="store_true",
-                        help="Use the fixed extended envelope only for a verified archive-only device job.")
+    lane = parser.add_mutually_exclusive_group()
+    lane.add_argument("--device-archive-budget", action="store_true",
+                      help="Use the fixed extended envelope only for a verified archive-only device job.")
+    lane.add_argument("--simulator-smoke", action="store_true",
+                      help="Execute a verified simulator smoke bundle.")
     parser.add_argument("--verify-access", action="store_true",
                         help="Print allowlisted public OIDC identity fields and HEAD status; no private job execution.")
     parser.add_argument("--verify-source", action="store_true",
@@ -1317,6 +1326,8 @@ def main(argv=None) -> int:
             return verify_source(transfer, args.source_sha256, temporary)
         temporary = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
         options = {"device_archive_budget": True} if args.device_archive_budget else {}
+        if args.simulator_smoke:
+            options["simulator_smoke"] = True
         code = run(transfer, args.source_sha256, args.timeout_seconds, temporary, **options)
     except BaseException:
         if args.verify_access:
