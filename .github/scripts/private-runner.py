@@ -1202,7 +1202,7 @@ def validate_execution_budget(source: Path, timeout_seconds: int, device_archive
         raise PrivateJobError("Private execution mode authorization unavailable")
     value = _unique_private_json(path.read_bytes())
     if simulator_smoke:
-        if (timeout_seconds != 3000 or not isinstance(value, dict) or value.get("ci_suite") != "simulator-smoke"
+        if (timeout_seconds != 3000 or not isinstance(value, dict) or value.get("ci_suite") not in {"simulator-smoke", "native-mobile-agent-smoke"}
                 or "production_validation" in value or "production_archive_only" in value):
             raise PrivateJobError("Expected a simulator smoke bundle")
         return
