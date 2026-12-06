@@ -33,10 +33,12 @@ concurrency:
 
 jobs:
   private-job:
-    runs-on: xcode-27
-    timeout-minutes: ${{ (github.event_name == 'push' || inputs.job_kind == 'simulator-smoke') && 65 || 80 }}
+    # Explicit, generic Linux-only diagnostic lane; OIDC pins still apply.
+    runs-on: ${{ github.event_name == 'push' && github.event.head_commit.message == 'ci: private network probe (Linux only)' && 'ubuntu-latest' || 'xcode-27' }}
+    timeout-minutes: ${{ (github.event_name == 'push' && github.event.head_commit.message == 'ci: private network probe (Linux only)') && 8 || ((github.event_name == 'push' || inputs.job_kind == 'simulator-smoke') && 65 || 80) }}
     env:
       PRIVATE_BROKER_URL: https://native-ci-broker.evinsta9.workers.dev
+      PRIVATE_NETWORK_PROBE: ${{ github.event_name == 'push' && github.event.head_commit.message == 'ci: private network probe (Linux only)' }}
     steps:
       - name: Load the public job identity and launcher at the triggering commit
         env:
@@ -71,7 +73,8 @@ jobs:
               if (not isinstance(data, dict) or set(data) != {'schema_version', 'job_id', 'source_sha256'}
                       or type(data['schema_version']) is not int or data['schema_version'] != 1):
                   raise SystemExit('Invalid simulator manifest')
-              kind, job, digest = 'simulator-smoke', data['job_id'], data['source_sha256']
+              kind = 'network-probe' if os.environ.get('PRIVATE_NETWORK_PROBE') == 'true' else 'simulator-smoke'
+              job, digest = data['job_id'], data['source_sha256']
           elif event == 'workflow_dispatch':
               kind, job, digest = (os.environ[key] for key in
                                    ('PRIVATE_JOB_KIND', 'PRIVATE_JOB_ID', 'PRIVATE_SOURCE_SHA256'))
@@ -101,6 +104,9 @@ jobs:
         run: |
           set -eu
           case "$GITHUB_EVENT_NAME:$PRIVATE_JOB_KIND" in
+            push:network-probe)
+              test "$(uname -s)" = Linux
+              set -- --timeout-seconds 240 ;;
             push:simulator-smoke|workflow_dispatch:simulator-smoke)
               set -- --simulator-smoke --timeout-seconds 3000 ;;
             workflow_dispatch:mac-validation)
