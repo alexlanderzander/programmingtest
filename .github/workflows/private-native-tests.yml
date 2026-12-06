@@ -34,11 +34,11 @@ concurrency:
 jobs:
   private-job:
     # Explicit, generic Linux-only diagnostic lane; OIDC pins still apply.
-    runs-on: ${{ github.event_name == 'push' && github.event.head_commit.message == 'ci: private network probe (Linux only)' && 'ubuntu-latest' || 'xcode-27' }}
-    timeout-minutes: ${{ (github.event_name == 'push' && github.event.head_commit.message == 'ci: private network probe (Linux only)') && 8 || ((github.event_name == 'push' || inputs.job_kind == 'simulator-smoke') && 65 || 80) }}
+    runs-on: ${{ github.event_name == 'push' && github.event.head_commit.message == 'PRIVATE_NETWORK_PROBE_LINUX_ONLY' && 'ubuntu-latest' || 'xcode-27' }}
+    timeout-minutes: ${{ (github.event_name == 'push' && github.event.head_commit.message == 'PRIVATE_NETWORK_PROBE_LINUX_ONLY') && 8 || ((github.event_name == 'push' || inputs.job_kind == 'simulator-smoke') && 65 || 80) }}
     env:
       PRIVATE_BROKER_URL: https://native-ci-broker.evinsta9.workers.dev
-      PRIVATE_NETWORK_PROBE: ${{ github.event_name == 'push' && github.event.head_commit.message == 'ci: private network probe (Linux only)' }}
+      PRIVATE_NETWORK_PROBE: ${{ github.event_name == 'push' && github.event.head_commit.message == 'PRIVATE_NETWORK_PROBE_LINUX_ONLY' }}
     steps:
       - name: Load the public job identity and launcher at the triggering commit
         env:
