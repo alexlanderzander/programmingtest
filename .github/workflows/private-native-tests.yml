@@ -35,10 +35,11 @@ jobs:
   private-job:
     # Explicit, generic Linux-only diagnostic lane; OIDC pins still apply.
     runs-on: ${{ github.event_name == 'push' && github.event.head_commit.message == 'PRIVATE_NETWORK_PROBE_LINUX_ONLY' && 'ubuntu-latest' || 'xcode-27' }}
-    timeout-minutes: ${{ (github.event_name == 'push' && github.event.head_commit.message == 'PRIVATE_NETWORK_PROBE_LINUX_ONLY') && 8 || ((github.event_name == 'push' || inputs.job_kind == 'simulator-smoke') && 65 || 80) }}
+    timeout-minutes: ${{ (github.event_name == 'push' && (github.event.head_commit.message == 'PRIVATE_NETWORK_PROBE_LINUX_ONLY' || github.event.head_commit.message == 'PRIVATE_NETWORK_PROBE_MACOS_ONLY')) && 8 || ((github.event_name == 'push' || inputs.job_kind == 'simulator-smoke') && 65 || 80) }}
     env:
       PRIVATE_BROKER_URL: https://native-ci-broker.evinsta9.workers.dev
-      PRIVATE_NETWORK_PROBE: ${{ github.event_name == 'push' && github.event.head_commit.message == 'PRIVATE_NETWORK_PROBE_LINUX_ONLY' }}
+      PRIVATE_NETWORK_PROBE: ${{ github.event_name == 'push' && (github.event.head_commit.message == 'PRIVATE_NETWORK_PROBE_LINUX_ONLY' || github.event.head_commit.message == 'PRIVATE_NETWORK_PROBE_MACOS_ONLY') }}
+      PRIVATE_NETWORK_PROBE_PLATFORM: ${{ github.event.head_commit.message == 'PRIVATE_NETWORK_PROBE_LINUX_ONLY' && 'Linux' || 'Darwin' }}
     steps:
       - name: Load the public job identity and launcher at the triggering commit
         env:
@@ -105,7 +106,7 @@ jobs:
           set -eu
           case "$GITHUB_EVENT_NAME:$PRIVATE_JOB_KIND" in
             push:network-probe)
-              test "$(uname -s)" = Linux
+              test "$(uname -s)" = "$PRIVATE_NETWORK_PROBE_PLATFORM"
               set -- --timeout-seconds 240 ;;
             push:simulator-smoke|workflow_dispatch:simulator-smoke)
               set -- --simulator-smoke --timeout-seconds 3000 ;;
