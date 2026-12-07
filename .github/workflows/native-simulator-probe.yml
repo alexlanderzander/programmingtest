@@ -1,79 +1,307 @@
 name: Native Simulator Probe
 
-on:
-  push:
-    branches: [main]
-    paths: [.github/workflows/native-simulator-probe.yml]
+'on':
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  simulator:
+  build:
     runs-on: xcode-27
-    timeout-minutes: 10
+    timeout-minutes: 8
     steps:
-      - name: Use current stable Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: '26.12.1'
-          check-latest: true
-          package-manager-cache: false
-      - name: Inspect genuine Apple toolchain
+      - name: Build signed synthetic products with Xcode 27.1
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/native-simulator-probe"
           export DEVELOPER_DIR=/Applications/Xcode_27.1.app/Contents/Developer
-          test -d "$DEVELOPER_DIR"
-          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
-          xcodebuild -version
-          xcrun --sdk iphonesimulator --show-sdk-version
-          swift --version
-          node --version
-          uname -m
-          xcrun simctl list runtimes --json > "$RUNNER_TEMP/native-simulator-probe/runtimes.json"
-          xcrun simctl list devicetypes --json > "$RUNNER_TEMP/native-simulator-probe/device-types.json"
-      - name: Boot the exact small iPhone simulator
+          xcodebuild -version | tee "$RUNNER_TEMP/producer-xcode.txt"
+          grep -Eq '^Xcode 27\.1([.]|$)' "$RUNNER_TEMP/producer-xcode.txt"
+          xcrun swift --version >> "$RUNNER_TEMP/producer-xcode.txt"
+          root="$RUNNER_TEMP/synthetic-producer"
+          mkdir -p "$root/Probe.xcodeproj/xcshareddata/xcschemes"
+          cd "$root"
+          cat > Probe.swift <<'SWIFT'
+          import SwiftUI
+
+          @main struct ProbeApp: App {
+              @State private var tested = false
+
+              var body: some Scene {
+                  WindowGroup {
+                      VStack(spacing: 20) {
+                          Text(tested ? "Synthetic probe confirmed" : "Synthetic probe ready")
+                          Button("Run synthetic probe") { tested = true }
+                      }
+                  }
+              }
+          }
+          SWIFT
+          cat > ProbeUITests.swift <<'SWIFT'
+          import XCTest
+
+          final class ProbeUITests: XCTestCase {
+              @MainActor func testCrossToolchain() {
+                  continueAfterFailure = false
+                  let app = XCUIApplication()
+                  app.launch()
+                  XCTAssertTrue(app.staticTexts["Synthetic probe ready"].waitForExistence(timeout: 10))
+                  let button = app.buttons["Run synthetic probe"]
+                  XCTAssertTrue(button.isHittable)
+                  button.tap()
+                  XCTAssertTrue(app.staticTexts["Synthetic probe confirmed"].waitForExistence(timeout: 5))
+                  let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+                  attachment.name = "CrossToolchainNativeScreen"
+                  attachment.lifetime = .keepAlways
+                  add(attachment)
+              }
+          }
+          SWIFT
+          cat > Probe.xcodeproj/project.pbxproj <<'PBX'
+          // !$*UTF8*$!
+          {
+            archiveVersion = 1;
+            classes = {};
+            objectVersion = 56;
+            rootObject = 000000000000000000000001;
+            objects = {
+              000000000000000000000001 = {isa = PBXProject; attributes = {TargetAttributes = {000000000000000000000011 = {TestTargetID = 000000000000000000000010;};};}; buildConfigurationList = 000000000000000000000020; compatibilityVersion = "Xcode 14.0"; developmentRegion = en; hasScannedForEncodings = 0; knownRegions = (en, Base); mainGroup = 000000000000000000000002; productRefGroup = 000000000000000000000003; projectDirPath = ""; projectRoot = ""; targets = (000000000000000000000010, 000000000000000000000011);};
+              000000000000000000000002 = {isa = PBXGroup; children = (000000000000000000000004, 000000000000000000000005, 000000000000000000000003); sourceTree = "<group>";};
+              000000000000000000000003 = {isa = PBXGroup; children = (000000000000000000000006, 000000000000000000000007); name = Products; sourceTree = "<group>";};
+              000000000000000000000004 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Probe.swift; sourceTree = "<group>";};
+              000000000000000000000005 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProbeUITests.swift; sourceTree = "<group>";};
+              000000000000000000000006 = {isa = PBXFileReference; explicitFileType = wrapper.application; path = Probe.app; sourceTree = BUILT_PRODUCTS_DIR;};
+              000000000000000000000007 = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; path = ProbeUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR;};
+              000000000000000000000008 = {isa = PBXBuildFile; fileRef = 000000000000000000000004;};
+              000000000000000000000009 = {isa = PBXBuildFile; fileRef = 000000000000000000000005;};
+              000000000000000000000010 = {isa = PBXNativeTarget; buildConfigurationList = 000000000000000000000021; buildPhases = (000000000000000000000012); buildRules = (); dependencies = (); name = Probe; productName = Probe; productReference = 000000000000000000000006; productType = "com.apple.product-type.application";};
+              000000000000000000000011 = {isa = PBXNativeTarget; buildConfigurationList = 000000000000000000000022; buildPhases = (000000000000000000000013); buildRules = (); dependencies = (000000000000000000000014); name = ProbeUITests; productName = ProbeUITests; productReference = 000000000000000000000007; productType = "com.apple.product-type.bundle.ui-testing";};
+              000000000000000000000012 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (000000000000000000000008); runOnlyForDeploymentPostprocessing = 0;};
+              000000000000000000000013 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (000000000000000000000009); runOnlyForDeploymentPostprocessing = 0;};
+              000000000000000000000014 = {isa = PBXTargetDependency; target = 000000000000000000000010; targetProxy = 000000000000000000000015;};
+              000000000000000000000015 = {isa = PBXContainerItemProxy; containerPortal = 000000000000000000000001; proxyType = 1; remoteGlobalIDString = 000000000000000000000010; remoteInfo = Probe;};
+              000000000000000000000020 = {isa = XCConfigurationList; buildConfigurations = (000000000000000000000023); defaultConfigurationIsVisible = 0; defaultConfigurationName = Debug;};
+              000000000000000000000021 = {isa = XCConfigurationList; buildConfigurations = (000000000000000000000024); defaultConfigurationIsVisible = 0; defaultConfigurationName = Debug;};
+              000000000000000000000022 = {isa = XCConfigurationList; buildConfigurations = (000000000000000000000025); defaultConfigurationIsVisible = 0; defaultConfigurationName = Debug;};
+              000000000000000000000023 = {isa = XCBuildConfiguration; name = Debug; buildSettings = {IPHONEOS_DEPLOYMENT_TARGET = "26.0"; SDKROOT = iphoneos; SUPPORTED_PLATFORMS = "iphonesimulator"; SWIFT_VERSION = "5.0"; TARGETED_DEVICE_FAMILY = "1,2";};};
+              000000000000000000000024 = {isa = XCBuildConfiguration; name = Debug; buildSettings = {CURRENT_PROJECT_VERSION = 1; GENERATE_INFOPLIST_FILE = YES; INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES; INFOPLIST_KEY_UILaunchScreen_Generation = YES; MARKETING_VERSION = "1.0"; PRODUCT_BUNDLE_IDENTIFIER = org.example.syntheticcrossprobe; PRODUCT_NAME = Probe;};};
+              000000000000000000000025 = {isa = XCBuildConfiguration; name = Debug; buildSettings = {GENERATE_INFOPLIST_FILE = YES; PRODUCT_BUNDLE_IDENTIFIER = org.example.syntheticcrossprobe.uitests; PRODUCT_NAME = ProbeUITests; TEST_TARGET_NAME = Probe;};};
+            };
+          }
+          PBX
+          cat > Probe.xcodeproj/xcshareddata/xcschemes/Probe.xcscheme <<'XML'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <Scheme version="1.7" LastUpgradeVersion="2710">
+            <BuildAction parallelizeBuildables="NO" buildImplicitDependencies="YES">
+              <BuildActionEntries>
+                <BuildActionEntry buildForTesting="YES" buildForRunning="YES">
+                  <BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="000000000000000000000010" BuildableName="Probe.app" BlueprintName="Probe" ReferencedContainer="container:Probe.xcodeproj"/>
+                </BuildActionEntry>
+                <BuildActionEntry buildForTesting="YES">
+                  <BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="000000000000000000000011" BuildableName="ProbeUITests.xctest" BlueprintName="ProbeUITests" ReferencedContainer="container:Probe.xcodeproj"/>
+                </BuildActionEntry>
+              </BuildActionEntries>
+            </BuildAction>
+            <TestAction buildConfiguration="Debug" selectedDebuggerIdentifier="Xcode.DebuggerFoundation.Debugger.LLDB" selectedLauncherIdentifier="Xcode.DebuggerFoundation.Launcher.LLDB" shouldUseLaunchSchemeArgsEnv="YES">
+              <Testables>
+                <TestableReference skipped="NO">
+                  <BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="000000000000000000000011" BuildableName="ProbeUITests.xctest" BlueprintName="ProbeUITests" ReferencedContainer="container:Probe.xcodeproj"/>
+                </TestableReference>
+              </Testables>
+            </TestAction>
+            <LaunchAction buildConfiguration="Debug"/>
+          </Scheme>
+          XML
+          xcodebuild build-for-testing -project Probe.xcodeproj -scheme Probe -configuration Debug \
+            -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath "$root/DerivedData" \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=YES CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- \
+            CODE_SIGNING_ALLOWED=YES AD_HOC_CODE_SIGNING_ALLOWED=YES PROVISIONING_PROFILE_SPECIFIER=
+          products="$root/DerivedData/Build/Products"
+          runs=("$products"/*.xctestrun)
+          test "${#runs[@]}" = 1
+          test -f "${runs[0]}"
+          for app in Probe.app ProbeUITests-Runner.app; do
+            codesign --verify --deep --strict "$products/Debug-iphonesimulator/$app"
+          done
+          # The archive contains only the synthetic Apple build products, with
+          # the xctestrun's original relative Products layout and signing bytes.
+          mkdir "$RUNNER_TEMP/synthetic-transfer"
+          ditto -c -k --sequesterRsrc --keepParent "$products" "$RUNNER_TEMP/synthetic-transfer/Products.zip"
+          cp "$RUNNER_TEMP/producer-xcode.txt" "$RUNNER_TEMP/synthetic-transfer/"
+      - name: Retain same-run synthetic Products
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: synthetic-products-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/synthetic-transfer/
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
+  execute:
+    needs: build
+    runs-on: macos-26
+    timeout-minutes: 13
+    steps:
+      - name: Restore only the synthetic Products from this run
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: synthetic-products-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/synthetic-transfer
+      - name: Run the same XCTest on both exact iOS 26 models
         shell: bash
-        timeout-minutes: 7
         run: |
           set -euo pipefail
+          transfer="$RUNNER_TEMP/synthetic-transfer"
+          mkdir "$RUNNER_TEMP/synthetic-results"
+          ditto -x -k "$transfer/Products.zip" "$transfer/restored"
           python3 - <<'PY'
-          import json, os, pathlib, subprocess
-          root = pathlib.Path(os.environ['RUNNER_TEMP']) / 'native-simulator-probe'
-          device_type = 'com.apple.CoreSimulator.SimDeviceType.iPhone-13-mini'
-          types = json.loads((root / 'device-types.json').read_text())['devicetypes']
-          assert any(item['identifier'] == device_type for item in types), 'Required device type unavailable'
-          runtimes = json.loads((root / 'runtimes.json').read_text())['runtimes']
-          compatible = [item for item in runtimes if item.get('isAvailable')
-                        and '.iOS-' in item['identifier'] and tuple(map(int, item['version'].split('.'))) >= (26, 0)
-                        and any(kind['identifier'] == device_type for kind in item.get('supportedDeviceTypes', []))]
-          assert compatible, 'Required iOS runtime unavailable'
-          runtime = max(compatible, key=lambda item: tuple(map(int, item['version'].split('.'))))
-          device = subprocess.check_output(['xcrun', 'simctl', 'create', 'NativeSimulatorProbe',
-                                           device_type, runtime['identifier']], text=True).strip()
-          (root / 'device.txt').write_text(device)
-          subprocess.run(['xcrun', 'simctl', 'boot', device], check=True)
-          subprocess.run(['xcrun', 'simctl', 'bootstatus', device, '-b'], check=True)
-          subprocess.run(['xcrun', 'simctl', 'io', device, 'screenshot', str(root / 'springboard.png')], check=True)
-          (root / 'probe.json').write_text(json.dumps({'device_type': device_type,
-              'runtime': runtime, 'device': device, 'capture': 'native-simulator-springboard',
-              'application_ui_tests_executed': 0}, indent=2))
+          import hashlib
+          import json
+          import os
+          import pathlib
+          import plistlib
+          import re
+          import shutil
+          import struct
+          import subprocess
+
+          root = pathlib.Path(os.environ["RUNNER_TEMP"])
+          products = root / "synthetic-transfer/restored/Products"
+          output = root / "synthetic-results"
+          (output / "producer-xcode.txt").write_bytes((root / "synthetic-transfer/producer-xcode.txt").read_bytes())
+
+          def run(args, *, check=True, timeout=30, **kwargs):
+              return subprocess.run(list(map(str, args)), check=check, timeout=timeout, text=True, **kwargs)
+
+          def version(value):
+              parts = tuple(map(int, value.split(".")))
+              return parts + (0,) * (3 - len(parts))
+
+          candidates = []
+          for developer in sorted(pathlib.Path("/Applications").glob("Xcode*.app/Contents/Developer")):
+              env = dict(os.environ, DEVELOPER_DIR=str(developer))
+              xcode = run(["xcodebuild", "-version"], env=env, capture_output=True, check=False, timeout=10)
+              if not re.search(r"^Xcode 26(?:\.|$)", xcode.stdout, re.M):
+                  continue
+              sdk = run(["xcodebuild", "-sdk", "iphonesimulator", "-version", "ProductVersion"],
+                        env=env, capture_output=True, timeout=10).stdout.strip()
+              if version(sdk)[0] == 26:
+                  candidates.append((version(sdk), str(developer), xcode.stdout))
+          if not candidates:
+              raise RuntimeError("The macos-26 runner has no verified Xcode 26 and iPhone Simulator SDK 26.")
+          sdk, developer, xcode = max(candidates)
+          env = dict(os.environ, DEVELOPER_DIR=developer)
+          swift = run(["xcrun", "swift", "--version"], env=env, capture_output=True).stdout
+          (output / "consumer-xcode.txt").write_text(xcode + swift)
+          sim = ["xcrun", "simctl"]
+          def inventory(kind, key):
+              return json.loads(run(sim + ["list", kind, "--json"], env=env, capture_output=True).stdout)[key]
+
+          device_types = inventory("devicetypes", "devicetypes")
+          runtimes = inventory("runtimes", "runtimes")
+          original, = products.glob("*.xctestrun")
+          product_folder = products / "Debug-iphonesimulator"
+          for name in ("Probe.app", "ProbeUITests-Runner.app"):
+              app = product_folder / name
+              run(["codesign", "--verify", "--deep", "--strict", app], env=env)
+              signature = run(["codesign", "-dv", app], env=env, capture_output=True)
+              if "Signature=adhoc" not in signature.stderr:
+                  raise RuntimeError(f"Synthetic product lacks its producer's ad-hoc signature: {name}")
+
+          def restore_paths(value):
+              if isinstance(value, dict):
+                  return {key: restore_paths(item) for key, item in value.items()}
+              if isinstance(value, list):
+                  return [restore_paths(item) for item in value]
+              if isinstance(value, str):
+                  value = re.sub(r"/Applications/Xcode_27\.1\.app/Contents/Developer/Platforms(?=/|$)",
+                                 "__PLATFORMS__", value)
+                  return re.sub(r"/[^:\\n]*?/synthetic-producer/DerivedData/Build/Products(?=/|$)",
+                                "__TESTROOT__", value)
+              return value
+
+          restored = products / "Synthetic.restored.xctestrun"
+          restored.write_bytes(plistlib.dumps(restore_paths(plistlib.loads(original.read_bytes()))))
+          receipt = {"producer_products_sha256": hashlib.sha256((root / "synthetic-transfer/Products.zip").read_bytes()).hexdigest(),
+                     "consumer_sdk": ".".join(map(str, sdk)), "devices": {}}
+          test = "ProbeUITests/ProbeUITests/testCrossToolchain"
+
+          for model, dimensions in (("iPhone 17 Pro Max", (1320, 2868)), ("iPad Pro 13-inch (M5)", (2064, 2752))):
+              folder = output / ("iphone" if model.startswith("iPhone") else "ipad")
+              folder.mkdir()
+              item = {"status": "preparing", "expected_pixels": dimensions}
+              receipt["devices"][model] = item
+              device = None
+              try:
+                  device_type, = [thing["identifier"] for thing in device_types if thing["name"] == model]
+                  compatible = [runtime for runtime in runtimes if runtime.get("isAvailable")
+                                and ".iOS-" in runtime["identifier"] and version(runtime["version"])[0] == 26
+                                and version(runtime["version"]) <= sdk
+                                and device_type in {entry.get("identifier") if isinstance(entry, dict) else entry
+                                                    for entry in runtime.get("supportedDeviceTypes", [])}]
+                  if not compatible:
+                      raise RuntimeError("No compatible installed iOS 26 runtime for the exact model")
+                  runtime = max(compatible, key=lambda row: version(row["version"]))
+                  item["runtime"] = runtime["identifier"]
+                  device = run(sim + ["create", "Synthetic XCTest " + model, device_type, runtime["identifier"]],
+                               env=env, capture_output=True, timeout=15).stdout.strip()
+                  if not re.fullmatch(r"[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}", device):
+                      device = None
+                      raise RuntimeError("No fresh simulator UUID")
+                  run(sim + ["boot", device], env=env, timeout=20)
+                  run(sim + ["bootstatus", device, "-b"], env=env, timeout=65)
+                  result = folder / "test.xcresult"
+                  item["status"] = "xctest-started"
+                  with (folder / "test.log").open("w") as log:
+                      run(["xcodebuild", "test-without-building", "-xctestrun", restored, "-destination", "id=" + device,
+                           "-parallel-testing-enabled", "NO", "-only-testing:" + test, "-resultBundlePath", result],
+                          env=env, stdout=log, stderr=subprocess.STDOUT, timeout=145)
+                  tool = ["xcrun", "xcresulttool"]
+                  summary = json.loads(run(tool + ["get", "test-results", "summary", "--path", result],
+                                           env=env, capture_output=True, timeout=20).stdout)
+                  (folder / "summary.json").write_text(json.dumps(summary, indent=2))
+                  expected = {"totalTestCount": 1, "passedTests": 1, "failedTests": 0, "skippedTests": 0}
+                  if any(type(summary.get(k)) is not int or summary[k] != v for k, v in expected.items()):
+                      raise RuntimeError("Expected exactly one successful native XCTest")
+                  export = folder / "attachments"
+                  run(tool + ["export", "attachments", "--path", result, "--output-path", export], env=env)
+                  manifest = json.loads((export / "manifest.json").read_text())
+                  identifiers = {test, "ProbeUITests/testCrossToolchain", "ProbeUITests.ProbeUITests/testCrossToolchain"}
+                  names = [entry["exportedFileName"] for row in manifest
+                           if row["testIdentifier"].removesuffix("()") in identifiers
+                           for entry in row["attachments"]
+                           if re.fullmatch(r"CrossToolchainNativeScreen(?:[_.].*)?", entry["suggestedHumanReadableName"])]
+                  name, = names
+                  if not re.fullmatch(r"[a-zA-Z0-9_.-]+\.png", name):
+                      raise RuntimeError("Unexpected screenshot attachment filename")
+                  png = export / name
+                  data = png.read_bytes()
+                  if data[:16] != b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" or struct.unpack(">II", data[16:24]) != dimensions:
+                      raise RuntimeError("XCTest screenshot did not match the exact native dimensions")
+                  shutil.copyfile(png, folder / "native.png")
+                  item.update(status="verified", pixels=dimensions, png_sha256=hashlib.sha256(data).hexdigest())
+              except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as error:
+                  item.update(status="failed", error=str(error))
+              finally:
+                  if device:
+                      for action in ("shutdown", "delete"):
+                          try:
+                              result = run(sim + [action, device], env=env, check=False, timeout=10)
+                              item[action + "_exit_code"] = result.returncode
+                          except (OSError, subprocess.SubprocessError) as error:
+                              item[action + "_error"] = type(error).__name__
+                  (output / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
+
+          if any(item["status"] != "verified" for item in receipt["devices"].values()):
+              raise SystemExit("Synthetic cross-toolchain XCTest did not pass on both models; inspect the original receipts.")
           PY
-      - name: Save generic simulator evidence
+      - name: Retain only synthetic XCTest evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: generic-native-simulator-probe
-          path: ${{ runner.temp }}/native-simulator-probe
+          name: synthetic-xctest-results-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/synthetic-results/
           retention-days: 1
-          if-no-files-found: error
-      - name: Shut down disposable simulator
-        if: always()
-        shell: bash
-        run: |
-          if test -f "$RUNNER_TEMP/native-simulator-probe/device.txt"; then
-            xcrun simctl shutdown "$(cat "$RUNNER_TEMP/native-simulator-probe/device.txt")" || true
-          fi
+          compression-level: 0
+          if-no-files-found: ignore
