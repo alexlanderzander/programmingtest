@@ -51,6 +51,9 @@ ARTIFACT_IDENTITY = "private-artifact-identity.json"
 MAX_TRANSPORT_DESCRIPTOR = 64 * 1024
 MAX_ARTIFACT_IDENTITY = 8 * 1024 ** 2
 MAX_EXPANDED_ARTIFACT = 320 * 1024 ** 2
+MAX_EXPANDED_REGULAR_ARTIFACT = 512 * 1024 ** 2
+REGULAR_ARTIFACT_KIND = "private-atlas-native-regular-simulator-build"
+SIMULATOR_FINALIZER = "ATLAS_PRIVATE_SIMULATOR_FINALIZER"
 MAX_ARTIFACT_FILES = 12_000
 RETAINED_MEMBER = "native/native-audit-app.zip"
 PHASE_FILE = "public-phase.json"
@@ -58,8 +61,8 @@ PRIVATE_PHASES = frozenset({"toolchain", "project-generation", "dependency-resol
     "code-integrity", "unit-tests", "result-readback", "preboot-fixture", "simulator-boot",
     "simulator-readiness", "simulator-install", "app-start", "native-observation", "cleanup"})
 LAUNCHER_PHASES = frozenset({"source-transfer", "source-integrity", "artifact-restore", "private-execution",
-    "phase-unavailable", "result-packaging", "result-upload"})
-PHASE_EVENTS = frozenset({"started", "finished"})
+    "phase-unavailable", "result-packaging", "result-upload", "simulator-cleanup"})
+PHASE_EVENTS = frozenset({"started", "finished", "failed"})
 PUBLIC_CLAIMS = ("iss", "aud", "iat", "exp", "nbf", "repository_id", "repository", "ref",
                  "sub", "workflow_ref", "workflow_sha", "run_id", "run_attempt", "actor_id",
                  "event_name")
@@ -297,13 +300,15 @@ def verify_source(broker, expected_sha256: str, temporary_root: Path) -> int:
     return 0
 
 
-def private_environment(source: Path, output: Path, parent=None, *, input_artifact=None, phase_control=None) -> dict:
+def private_environment(source: Path, output: Path, parent=None, *, input_artifact=None, phase_control=None,
+                        simulator_finalizer=None) -> dict:
     environment = dict(os.environ if parent is None else parent)
     for name in list(environment):
         if (name.startswith("ACTIONS_") or name in {
                 "GITHUB_TOKEN", "GH_TOKEN", "GITHUB_STEP_SUMMARY", "GITHUB_OUTPUT",
                 "GITHUB_ENV", "GITHUB_PATH", "RUNNER_DEBUG", "PRIVATE_BROKER_URL",
-                "PRIVATE_JOB_ID", "PRIVATE_SOURCE_SHA256", "PRIVATE_INPUT_ARTIFACT", "PRIVATE_PHASE_CONTROL"}):
+                "PRIVATE_JOB_ID", "PRIVATE_SOURCE_SHA256", "PRIVATE_INPUT_ARTIFACT", "PRIVATE_PHASE_CONTROL",
+                SIMULATOR_FINALIZER}):
             environment.pop(name, None)
     environment.update(RESULTS_DIR=str(output), GITHUB_WORKSPACE=str(source),
                        PRIVATE_SOURCE_DIR=str(source))
@@ -311,6 +316,8 @@ def private_environment(source: Path, output: Path, parent=None, *, input_artifa
         environment["PRIVATE_INPUT_ARTIFACT"] = str(input_artifact)
     if phase_control is not None:
         environment["PRIVATE_PHASE_CONTROL"] = str(phase_control)
+    if simulator_finalizer is not None:
+        environment[SIMULATOR_FINALIZER] = str(simulator_finalizer)
     return environment
 
 
@@ -426,14 +433,16 @@ def read_artifact_transport(source: Path):
     return value
 
 
-def _artifact_relative(name):
+def _artifact_relative(name, *, regular=False):
     if (not isinstance(name, str) or not name or "\\" in name or ":" in name
             or any(ord(char) < 32 for char in name)):
         raise PrivateJobError("Unsafe private artifact member")
     path = PurePosixPath(name)
     if (path.is_absolute() or str(path) != name or any(part in {".", ".."} for part in path.parts)
             or any(part in {".git", ".build", "DerivedData", "SourcePackages"} for part in path.parts)
-            or any(part.endswith((".app", ".appex")) for part in path.parts)
+            or any(part.endswith(".app") or (part.endswith(".appex") and not (
+                regular and index == 1 and path.parts[:2] == ("PlugIns", "AtlasWidgets.appex")))
+                   for index, part in enumerate(path.parts))
             or path.suffix.lower() in {".p8", ".p12", ".pfx", ".pem", ".key", ".mobileprovision",
                                        ".swift", ".m", ".mm", ".c", ".cc", ".cpp", ".h", ".hpp", ".xcconfig"}
             or path.name in {"DevSecrets.swift", ".env"}):
@@ -449,8 +458,9 @@ def _artifact_inventory(identity, transport):
             or not isinstance(identity.get("files"), dict) or not 1 <= len(identity["files"]) <= MAX_ARTIFACT_FILES):
         raise PrivateJobError("Pinned private artifact identity differs")
     total, folded = 0, set()
+    regular = identity.get("kind") == REGULAR_ARTIFACT_KIND
     for name, record in identity["files"].items():
-        _artifact_relative(name)
+        _artifact_relative(name, regular=regular)
         normal = unicodedata.normalize("NFC", name).casefold()
         if (normal in folded or not isinstance(record, dict) or set(record) != {"bytes", "sha256", "mode"}
                 or type(record["bytes"]) is not int or record["bytes"] < 0
@@ -459,7 +469,7 @@ def _artifact_inventory(identity, transport):
             raise PrivateJobError("Invalid private artifact inventory")
         folded.add(normal)
         total += record["bytes"]
-    if total > MAX_EXPANDED_ARTIFACT:
+    if total > (MAX_EXPANDED_REGULAR_ARTIFACT if regular else MAX_EXPANDED_ARTIFACT):
         raise PrivateJobError("Private artifact inventory expansion limit")
     if any('/'.join(name.split('/')[:index]) in folded
            for name in folded for index in range(1, len(name.split('/')))):
@@ -485,7 +495,8 @@ def extract_retained_artifact(outer_path, output, transport, identity_path):
     raw_identity = identity_path.read_bytes()
     if len(raw_identity) != transport["identity"]["size"] or hashlib.sha256(raw_identity).hexdigest() != transport["identity"]["sha256"]:
         raise PrivateJobError("Pinned original identity integrity differs")
-    inventory = _artifact_inventory(_unique_private_json(raw_identity), transport)
+    identity = _unique_private_json(raw_identity)
+    inventory = _artifact_inventory(identity, transport)
     created = False
     try:
         with zipfile.ZipFile(outer_path) as outer:
@@ -527,7 +538,7 @@ def extract_retained_artifact(outer_path, output, transport, identity_path):
                 raise PrivateJobError("Private artifact member inventory differs")
             for entry in entries:
                 relative = entry.filename[4:]
-                _artifact_relative(relative)
+                _artifact_relative(relative, regular=identity.get("kind") == REGULAR_ARTIFACT_KIND)
                 record, mode = inventory[relative], entry.external_attr >> 16
                 if (entry.is_dir() or entry.flag_bits & 1 or stat.S_IFMT(mode) not in {0, stat.S_IFREG}
                         or (mode & 0o777) != record["mode"] or entry.file_size != record["bytes"]):
@@ -858,7 +869,7 @@ class Broker:
             failure.retained_diagnostic = retained_failure_diagnostic(stage, error, response_status)
             raise failure from None
 
-    def upload(self, archive: Path, exit_code: int, status: str) -> None:
+    def upload(self, archive: Path, exit_code: int, status: str, *, require_retained_r2=False):
         if not 0 < archive.stat().st_size <= MAX_RESULT:
             raise PrivateJobError("Result archive size limit")
         archive_hash = hashlib.sha256()
@@ -876,8 +887,15 @@ class Broker:
                 parts.append({"index": index, "size": len(chunk), "sha256": digest})
         manifest = {"status": status, "exit_code": exit_code, "parts": parts,
                     "total_bytes": archive.stat().st_size, "archive_sha256": archive_hash.hexdigest()}
-        self._post("/complete", json.dumps(manifest, separators=(",", ":")).encode(),
-                   {"Content-Type": "application/json"})
+        raw = self._post("/complete", json.dumps(manifest, separators=(",", ":")).encode(),
+                         {"Content-Type": "application/json"})
+        if require_retained_r2:
+            receipt = _unique_private_json(raw)
+            if (not isinstance(receipt, dict) or receipt.get("complete") is not True
+                    or receipt.get("result_storage") != "r2" or receipt.get("retained") is not True
+                    or receipt.get("archive_sha256") != manifest["archive_sha256"]):
+                raise PrivateJobError("Durable R2 completion receipt unavailable")
+            return {"result_storage": "r2", "retained": True, "archive_sha256": manifest["archive_sha256"]}
 
     def _post(self, suffix, payload, headers, *, success_statuses=(200,)):
         # Result parts may reach another edge after its negative KV cache has
@@ -891,8 +909,10 @@ class Broker:
                                   deadline=deadline) as response:
                     if response.status not in success_statuses:
                         raise PrivateJobError("Private result transfer failed")
-                    response.read(64 * 1024)
-                return
+                    raw = response.read(64 * 1024 + 1)
+                    if len(raw) > 64 * 1024:
+                        raise PrivateJobError("Private result response limit")
+                return raw
             except urllib.error.HTTPError as error:
                 if error.code not in {409, 429, 500, 502, 503, 504}:
                     raise PrivateJobError("Private result transfer failed") from None
@@ -994,7 +1014,8 @@ def write_private_phase(phase, event):
 
 def public_phase(phase, event, started):
     if (not isinstance(phase, str) or not isinstance(event, str)
-            or phase not in PRIVATE_PHASES | LAUNCHER_PHASES or event not in PHASE_EVENTS):
+            or phase not in PRIVATE_PHASES | LAUNCHER_PHASES or event not in PHASE_EVENTS
+            or event == "failed" and phase != "simulator-cleanup"):
         return
     try:
         elapsed = max(0, min(86400, int(time.monotonic() - started)))
@@ -1100,7 +1121,8 @@ def relay_private_status(output, broker, source_sha256, child_started, stopped):
 
 
 def execute_private(source: Path, output: Path, timeout_seconds: int, *, parent_environment=None,
-                    input_artifact=None, progress_started=None, broker=None, source_sha256=None) -> int:
+                    input_artifact=None, progress_started=None, broker=None, source_sha256=None,
+                    simulator_finalizer=None) -> int:
     output.mkdir(mode=0o700, parents=True, exist_ok=True)
     control = output.parent / "phase-control"
     try:
@@ -1131,7 +1153,7 @@ def execute_private(source: Path, output: Path, timeout_seconds: int, *, parent_
         try:
             process = subprocess.Popen([sys.executable, str(source / ENTRYPOINT)], cwd=source,
                 env=private_environment(source, output, parent_environment, input_artifact=input_artifact,
-                                        phase_control=control), stdout=log,
+                                        phase_control=control, simulator_finalizer=simulator_finalizer), stdout=log,
                 stderr=subprocess.STDOUT, start_new_session=True)
             if child_started is not None: child_started.set()
             code = process.wait(timeout=timeout_seconds)
@@ -1214,6 +1236,186 @@ def validate_execution_budget(source: Path, timeout_seconds: int, device_archive
         raise PrivateJobError("Extended budget requires the explicit production device archive")
 
 
+def _owned_bytes(path, maximum, *, private=False, hash_only=False):
+    """Stable bounded reads; a child cannot hand off a link to another file."""
+    for parent in path.parents:
+        if parent.is_symlink():
+            raise PrivateJobError("Linked simulator handoff directory")
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        before = os.fstat(descriptor)
+        if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid() or before.st_nlink != 1
+                or not 0 < before.st_size <= maximum
+                or private and stat.S_IMODE(before.st_mode) != 0o600):
+            raise PrivateJobError("Invalid simulator handoff file")
+        blocks, size, digest = [], 0, hashlib.sha256()
+        while block := os.read(descriptor, min(65536, maximum + 1 - size)):
+            size += len(block)
+            digest.update(block)
+            if not hash_only:
+                blocks.append(block)
+            if size > maximum:
+                raise PrivateJobError("Simulator handoff file limit")
+        after, named = os.fstat(descriptor), path.lstat()
+        fields = ("st_dev", "st_ino", "st_mode", "st_nlink", "st_uid", "st_size", "st_mtime_ns", "st_ctime_ns")
+        if size != before.st_size or any(getattr(before, key) != getattr(after, key)
+                or getattr(after, key) != getattr(named, key) for key in fields):
+            raise PrivateJobError("Simulator handoff changed during read")
+        return (digest.hexdigest(), size) if hash_only else b"".join(blocks)
+    finally:
+        os.close(descriptor)
+
+
+def _simulator_environment(developer):
+    environment = {key: value for key, value in os.environ.items()
+                   if key in {"HOME", "USER", "LOGNAME", "TMPDIR", "LANG"} or key.startswith("LC_")}
+    environment.update(PATH="/usr/bin:/bin:/usr/sbin:/sbin", DEVELOPER_DIR=developer)
+    return environment
+
+
+def _simulator_command(command, developer, timeout=15):
+    result = subprocess.run(command, env=_simulator_environment(developer),
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, check=False)
+    if result.returncode or len(result.stdout) > 1024 * 1024:
+        raise PrivateJobError("Owned simulator command failed")
+    return result.stdout
+
+
+def _simulator_inventory(tool, developer):
+    value = _unique_private_json(_simulator_command([tool, "list", "devices", "--json"], developer))
+    devices = value.get("devices") if isinstance(value, dict) else None
+    if not isinstance(devices, dict):
+        raise PrivateJobError("Invalid simulator inventory")
+    rows = {}
+    for runtime, entries in devices.items():
+        if not isinstance(runtime, str) or not isinstance(entries, list):
+            raise PrivateJobError("Invalid simulator inventory runtime")
+        for entry in entries:
+            identifier = entry.get("udid") if isinstance(entry, dict) else None
+            if (not isinstance(identifier, str) or str(uuid.UUID(identifier)).upper() != identifier
+                    or identifier in rows):
+                raise PrivateJobError("Invalid simulator inventory identity")
+            rows[identifier] = (runtime, entry)
+    return rows
+
+
+def _trusted_simulators():
+    approved = {}
+    for candidate in sorted(Path("/Applications").glob("Xcode*.app/Contents/Developer")):
+        developer = candidate.resolve(strict=True)
+        if not re.fullmatch(r"/Applications/Xcode[^/]*\.app/Contents/Developer", str(developer)):
+            continue
+        tool = Path(_simulator_command(["/usr/bin/xcrun", "--find", "simctl"], str(developer)).decode().strip())
+        resolved = tool.resolve(strict=True)
+        if not resolved.is_relative_to(developer) or not resolved.is_file() or not os.access(resolved, os.X_OK):
+            raise PrivateJobError("Simulator executable is outside the approved Xcode")
+        approved[str(candidate)] = {"tool": str(resolved), "developer": str(developer),
+                                    "before": set(_simulator_inventory(str(resolved), str(developer)))}
+    if not approved:
+        raise PrivateJobError("No trusted native simulator toolchain")
+    return approved
+
+
+def prepare_simulator_finalizer(source, workspace):
+    path = source / "bundle-provenance.json"
+    if not path.exists() and not path.is_symlink():
+        return None
+    provenance = _unique_private_json(_owned_bytes(path, 4 * 1024 ** 2))
+    if not isinstance(provenance, dict) or "regular_simulator_cleanup_after_upload" not in provenance:
+        return None
+    if (provenance.get("regular_simulator_cleanup_after_upload") is not True
+            or provenance.get("ci_suite") != "native-mobile-agent-smoke"
+            or provenance.get("mobile_agent_mode") != "interactive"
+            or not re.fullmatch(r"[a-f0-9]{40}", str(provenance.get("source_revision", "")))):
+        raise PrivateJobError("Simulator finalization requires the exact opted-in regular suite")
+    approved = _trusted_simulators()
+    channel = workspace / "simulator-finalizer"
+    channel.mkdir(mode=0o700)
+    identity = channel.stat()
+    return {"request": channel / "finalizer.json", "directory_identity": (identity.st_dev, identity.st_ino),
+            "approved": approved, "source_revision": provenance["source_revision"]}
+
+
+def simulator_cleanup_intent(context, output, exit_code):
+    """Archive intent before upload; completion is witnessed separately afterward."""
+    channel = context["request"].parent
+    identity = channel.lstat()
+    if (not stat.S_ISDIR(identity.st_mode) or identity.st_uid != os.getuid()
+            or stat.S_IMODE(identity.st_mode) != 0o700
+            or (identity.st_dev, identity.st_ino) != context["directory_identity"]):
+        raise PrivateJobError("Simulator finalizer directory identity changed")
+    request = _unique_private_json(_owned_bytes(context["request"], 4096, private=True))
+    if (not isinstance(request, dict) or set(request) != {"schema_version", "simulator_id", "developer_dir"}
+            or type(request["schema_version"]) is not int or request["schema_version"] != 1
+            or not isinstance(request["simulator_id"], str)
+            or str(uuid.UUID(request["simulator_id"])).upper() != request["simulator_id"]
+            or not isinstance(request["developer_dir"], str)
+            or request["developer_dir"] not in context["approved"]):
+        raise PrivateJobError("Invalid simulator finalizer request")
+    trusted = context["approved"][request["developer_dir"]]
+    identifier = request["simulator_id"]
+    if identifier in trusted["before"]:
+        raise PrivateJobError("Simulator existed before this job")
+    state = _unique_private_json(_owned_bytes(output / "mobile-agent-evidence/native-build-state.json", 2 * 1024 ** 2))
+    runtime = state.get("runtime", {}) if isinstance(state, dict) else {}
+    if (state.get("simulator_id") != identifier or state.get("xcode", {}).get("developer_dir") != request["developer_dir"]
+            or runtime.get("device_type") != "com.apple.CoreSimulator.SimDeviceType.iPhone-13-mini"
+            or not str(runtime.get("identifier", "")).startswith("com.apple.CoreSimulator.SimRuntime.iOS-")):
+        raise PrivateJobError("Simulator build ownership receipt differs")
+    inventory = _simulator_inventory(trusted["tool"], trusted["developer"])
+    if identifier in inventory:
+        actual_runtime, entry = inventory[identifier]
+        if (actual_runtime != runtime["identifier"] or entry.get("name") != "Atlas CI iPhone 13 mini"
+                or entry.get("deviceTypeIdentifier") != runtime["device_type"]):
+            raise PrivateJobError("Simulator live ownership receipt differs")
+    archive_path, manifest_path = output / RETAINED_MEMBER, output / "native/native-audit-app-manifest.json"
+    compiled = archive_path.exists() or archive_path.is_symlink() or manifest_path.exists() or manifest_path.is_symlink()
+    artifact = None
+    if compiled:
+        report = _unique_private_json(_owned_bytes(output / "mobile-agent-evidence/run.json", 2 * 1024 ** 2))
+        artifact = report.get("compiled_app_artifact") if isinstance(report, dict) else None
+        raw_manifest = _owned_bytes(manifest_path, MAX_ARTIFACT_IDENTITY)
+        manifest = _unique_private_json(raw_manifest)
+        digest, size = _owned_bytes(archive_path, MAX_INPUT_ARTIFACT, hash_only=True)
+        if (not isinstance(artifact, dict) or artifact.get("archive") != RETAINED_MEMBER
+                or artifact.get("manifest") != "native/native-audit-app-manifest.json"
+                or artifact.get("archive_bytes") != size or artifact.get("archive_sha256") != digest
+                or artifact.get("manifest_bytes") != len(raw_manifest)
+                or artifact.get("manifest_sha256") != hashlib.sha256(raw_manifest).hexdigest()
+                or artifact.get("built_source_revision") != context["source_revision"]
+                or not isinstance(manifest, dict) or manifest.get("kind") != REGULAR_ARTIFACT_KIND
+                or manifest.get("built_source_revision") != context["source_revision"]
+                or manifest.get("archive_sha256") != digest or manifest.get("archive_bytes") != size
+                or manifest.get("compatibility", {}).get("bundle_id") != "io.evinsta.atlas"):
+            raise PrivateJobError("Compiled regular app persistence identity differs")
+    elif exit_code == 0:
+        raise PrivateJobError("Successful regular run has no sealed app export")
+    context.update(target=identifier, trusted=trusted, runtime=runtime)
+    return {"schema_version": 1, "kind": "owned-simulator-cleanup-intent", **request,
+            "created_during_job": True, "compiled_app_artifact": artifact,
+            "cleanup_confirmed": False, "cleanup_requires_retained_r2_completion": True}
+
+
+def cleanup_owned_simulator(context):
+    trusted, identifier = context["trusted"], context["target"]
+    inventory = _simulator_inventory(trusted["tool"], trusted["developer"])
+    if identifier not in inventory:
+        return
+    runtime, entry = inventory[identifier]
+    if (runtime != context["runtime"]["identifier"] or entry.get("name") != "Atlas CI iPhone 13 mini"
+            or entry.get("deviceTypeIdentifier") != context["runtime"]["device_type"]):
+        raise PrivateJobError("Simulator ownership changed before cleanup")
+    # Shutdown is optional for an already stopped device. Deletion and absence
+    # verification are the only successful cleanup receipt.
+    try:
+        _simulator_command([trusted["tool"], "shutdown", identifier], trusted["developer"], timeout=10)
+    except (PrivateJobError, subprocess.TimeoutExpired):
+        pass
+    _simulator_command([trusted["tool"], "delete", identifier], trusted["developer"], timeout=15)
+    if identifier in _simulator_inventory(trusted["tool"], trusted["developer"]):
+        raise PrivateJobError("Owned simulator remains after deletion")
+
+
 def run(broker: Broker, expected_sha256: str, timeout_seconds: int, temporary_root: Path,
         *, device_archive_budget: bool = False, simulator_smoke: bool = False) -> int:
     code, status = 1, "error"
@@ -1223,6 +1425,7 @@ def run(broker: Broker, expected_sha256: str, timeout_seconds: int, temporary_ro
         workspace.chmod(0o700)
         output = workspace / "results"
         output.mkdir(mode=0o700)
+        finalizer, cleanup_ready = None, False
         try:
             archive = workspace / "source.zip"
             public_phase("source-transfer", "started", started)
@@ -1232,6 +1435,7 @@ def run(broker: Broker, expected_sha256: str, timeout_seconds: int, temporary_ro
             public_phase("source-integrity", "started", started)
             extract_source(archive, source)
             validate_execution_budget(source, timeout_seconds, device_archive_budget, simulator_smoke)
+            finalizer = prepare_simulator_finalizer(source, workspace)
             public_phase("source-integrity", "finished", started)
             transport = read_artifact_transport(source)
             descriptor = read_artifact_descriptor(source)
@@ -1249,7 +1453,8 @@ def run(broker: Broker, expected_sha256: str, timeout_seconds: int, temporary_ro
                 broker.download_artifact(artifact, descriptor)
                 public_phase("artifact-restore", "finished", started)
             code = execute_private(source, output, timeout_seconds, input_artifact=artifact, progress_started=started,
-                                   broker=broker, source_sha256=expected_sha256)
+                                   broker=broker, source_sha256=expected_sha256,
+                                   **({"simulator_finalizer": finalizer["request"]} if finalizer is not None else {}))
             public_phase("private-execution", "finished", started)
             status = "pass" if code == 0 else "fail"
         except BaseException as error:
@@ -1279,13 +1484,55 @@ def run(broker: Broker, expected_sha256: str, timeout_seconds: int, temporary_ro
                             safe[key] = diagnostic[key]
                     (output / "launcher-diagnostic.json").write_text(json.dumps(safe, sort_keys=True))
             code, status = 1, "error"
+        if finalizer is not None:
+            try:
+                intent = simulator_cleanup_intent(finalizer, output, code)
+                cleanup_ready = True
+            except BaseException as error:
+                intent = {"schema_version": 1, "kind": "owned-simulator-cleanup-intent",
+                          "cleanup_confirmed": False, "cleanup_requires_retained_r2_completion": True,
+                          "handoff_valid": False, "error_type": type(error).__name__}
+                code, status = 1, "error"
+            intent_path = output / "launcher-simulator-cleanup-intent.json"
+            descriptor = os.open(intent_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(descriptor, "w") as stream:
+                json.dump(intent, stream, sort_keys=True)
         archive = workspace / "results.zip"
         public_phase("result-packaging", "started", started)
         result_archive(output, archive)
         public_phase("result-packaging", "finished", started)
         public_phase("result-upload", "started", started)
-        broker.upload(archive, code, status)
+        try:
+            receipt = broker.upload(archive, code, status, **({"require_retained_r2": True} if finalizer is not None else {}))
+            if finalizer is not None and (not isinstance(receipt, dict) or receipt.get("result_storage") != "r2"
+                    or receipt.get("retained") is not True
+                    or receipt.get("archive_sha256") != _owned_bytes(archive, MAX_RESULT, hash_only=True)[0]):
+                raise PrivateJobError("Durable result receipt differs from the private archive")
+        except BaseException:
+            if finalizer is not None:
+                # Preserve sealed local bytes when remote durability is unknown.
+                # A hosted runner's later teardown is outside this launcher's control.
+                retained = temporary_root / ("private-native-unuploaded-" + str(uuid.uuid4()))
+                retained.mkdir(mode=0o700)
+                shutil.move(str(archive), retained / "results.zip")
+                descriptor = os.open(retained / "cleanup-receipt.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(descriptor, "w") as stream:
+                    json.dump({"schema_version": 1, "r2_completion_verified": False,
+                               "cleanup_confirmed": False, "simulator_retained": True}, stream)
+                public_phase("simulator-cleanup", "failed", started)
+            raise
         public_phase("result-upload", "finished", started)
+        if finalizer is not None:
+            public_phase("simulator-cleanup", "started", started)
+            try:
+                if not cleanup_ready:
+                    raise PrivateJobError("Simulator cleanup ownership was not established")
+                cleanup_owned_simulator(finalizer)
+            except BaseException:
+                code = code or 1
+                public_phase("simulator-cleanup", "failed", started)
+            else:
+                public_phase("simulator-cleanup", "finished", started)
     return code
 
 
