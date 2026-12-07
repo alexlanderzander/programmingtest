@@ -140,7 +140,7 @@ jobs:
 
   execute:
     needs: build
-    runs-on: macos-26
+    runs-on: macos-latest
     timeout-minutes: 13
     steps:
       - name: Restore only the synthetic Products from this run
