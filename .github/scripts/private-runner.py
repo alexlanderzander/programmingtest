@@ -245,6 +245,8 @@ def verify_access(broker, *, wait_seconds=180) -> int:
         try:
             with broker.opener.open(request, timeout=remaining_timeout(deadline, 30) if wait_seconds else 30) as response:
                 status = response.status
+                if status == 200:
+                    broker.observe_result_limit(response.headers)
                 # Never consume source bytes, including on a bad upstream.
             print(json.dumps({"stage": "source-head", "http_status": status}, sort_keys=True))
             return 0 if status == 200 else 1
@@ -634,6 +636,30 @@ class Broker:
         self.base = origin.rstrip("/") + "/jobs/" + job
         self.environment = os.environ if environment is None else environment
         self.opener = opener or urllib.request.build_opener(NoRedirect())
+        self.max_result_parts = None
+        self._result_limit_seen = False
+        self._result_limit_invalid = False
+
+    def observe_result_limit(self, headers):
+        values = [value for name, value in headers.items()
+                  if name.lower() == "x-private-ci-max-result-parts"]
+        try:
+            if not values:
+                limit = None
+            elif (len(values) != 1 or not isinstance(values[0], str)
+                  or re.fullmatch(r"[1-9][0-9]?", values[0]) is None
+                  or int(values[0]) > MAX_PARTS):
+                raise PrivateJobError("Invalid source result limit")
+            else:
+                limit = int(values[0])
+            if self._result_limit_seen and limit != self.max_result_parts:
+                raise PrivateJobError("Source result limit changed")
+        except PrivateJobError:
+            # Even the failure diagnostic must not upload under an ambiguous cap.
+            self._result_limit_invalid = True
+            raise
+        self.max_result_parts = limit
+        self._result_limit_seen = True
 
     def token(self, *, deadline=None) -> str:
         endpoint = self.environment.get("ACTIONS_ID_TOKEN_REQUEST_URL", "")
@@ -686,6 +712,8 @@ class Broker:
                 with self.request("/source", deadline=deadline) as response:
                     stage, response_status = "source-response-identity", response.status
                     correlation = retained_correlation(response.headers)
+                    if response_status == 200:
+                        self.observe_result_limit(response.headers)
                     announced = response.headers.get("Content-Length", "")
                     if response_status != 200 or not re.fullmatch(r"[1-9][0-9]{0,7}", announced) or int(announced) > MAX_SOURCE:
                         raise PrivateJobError("Invalid source size")
@@ -870,14 +898,19 @@ class Broker:
             raise failure from None
 
     def upload(self, archive: Path, exit_code: int, status: str, *, require_retained_r2=False):
+        if self._result_limit_invalid:
+            raise PrivateJobError("Invalid source result limit")
         if not 0 < archive.stat().st_size <= MAX_RESULT:
+            raise PrivateJobError("Result archive size limit")
+        part_limit = MAX_PARTS if self.max_result_parts is None else min(MAX_PARTS, self.max_result_parts)
+        if self.max_result_parts is not None and archive.stat().st_size > part_limit * CHUNK_SIZE:
             raise PrivateJobError("Result archive size limit")
         archive_hash = hashlib.sha256()
         parts = []
         with archive.open("rb") as stream:
             while chunk := stream.read(CHUNK_SIZE):
                 index = len(parts)
-                if index >= MAX_PARTS:
+                if index >= part_limit:
                     raise PrivateJobError("Result chunk limit")
                 digest = hashlib.sha256(chunk).hexdigest()
                 self._post("/result/" + str(index), chunk,
